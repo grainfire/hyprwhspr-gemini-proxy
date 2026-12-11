@@ -14,6 +14,9 @@ Because everything runs alongside the system `hyprwhspr` package (`0` upstream f
   - **Hot-reloaded settings:** Reads `rest_body.mode` (`"SMART"` or `"VERBATIM"`), `rest_body.custom_vocabulary` (up to 1,000 terms), and language settings from `~/.config/hyprwhspr/config.json` on every recording—no service restart needed after vocabulary edits.
 - **Batch REST Fallback (`gemini-transcribe-1`):**
   - Serves `POST /v1/audio/transcriptions` backed by Google's `/v1beta/interactions` API with a persistent `requests.Session` connection pool.
+- **Scoped CJK Pill Preview Font Override:**
+  - `hyprwhspr`'s `mic-osd` pill preview uses Cairo's toy text API (`select_font_face("sans-serif")`), which ignores fontconfig `<accept>` fallbacks and draws missing-glyph boxes (`□□□`) for Chinese when `sans-serif` resolves to `Liberation Sans`.
+  - Ships a `hyprwhspr.service` systemd drop-in (`systemd/hyprwhspr.service.d/font.conf`) setting `FONTCONFIG_FILE` to `config/fonts.conf` (`Noto Sans CJK SC`), rendering both Latin and Chinese/CJK previews cleanly without altering system fonts or modifying `/usr/lib/hyprwhspr/`.
 - **Omarchy Bar Widget (`omarchy-plugin/grainfire.hyprwhspr/`):**
   - Minimal rounded-triangle bar indicator showing `hyprwhspr` state (`ready`, `recording`, `processing`, `error`, `stopped`), left-click to toggle dictation (`omarchy-dictation toggle`), and right-click to restart both `hyprwhspr-gemini-proxy.service` and `hyprwhspr.service`.
 
@@ -87,10 +90,13 @@ If installed with `./install.sh --with-plugin`:
 
 ```text
 ├── bin/hyprwhspr-gemini-transcribe-proxy    # HTTP + WebSocket bridge script
-├── systemd/hyprwhspr-gemini-proxy.service   # User systemd unit (127.0.0.1:8787)
+├── systemd/
+│   ├── hyprwhspr-gemini-proxy.service       # User systemd unit (127.0.0.1:8787)
+│   └── hyprwhspr.service.d/font.conf        # Drop-in setting scoped FONTCONFIG_FILE
 ├── config/
 │   ├── config.live.example.json             # Live streaming preset (gemini-transcribe-live-1)
-│   └── config.batch.example.json            # Batch REST preset (gemini-transcribe-1)
+│   ├── config.batch.example.json            # Batch REST preset (gemini-transcribe-1)
+│   └── fonts.conf                           # Noto Sans CJK SC override for mic-osd preview
 ├── omarchy-plugin/grainfire.hyprwhspr/      # Optional Omarchy bar widget (QML)
 └── install.sh                               # Safe, idempotent user installer
 ```

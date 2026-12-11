@@ -49,8 +49,10 @@ done
 
 BIN_DEST="${HOME}/.local/bin/hyprwhspr-gemini-transcribe-proxy"
 UNIT_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/hyprwhspr-gemini-proxy.service"
+DROPIN_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/hyprwhspr.service.d/font.conf"
 CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hyprwhspr"
 CFG_DEST="${CFG_DIR}/config.json"
+FONTS_DEST="${CFG_DIR}/fonts.conf"
 CRED_PATH="${XDG_DATA_HOME:-$HOME/.local/share}/hyprwhspr/credentials"
 PLUGIN_DEST="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/grainfire.hyprwhspr"
 
@@ -59,6 +61,10 @@ echo "Installed proxy: ${BIN_DEST}"
 
 install -Dm644 "${SCRIPT_DIR}/systemd/hyprwhspr-gemini-proxy.service" "${UNIT_DEST}"
 echo "Installed systemd unit: ${UNIT_DEST}"
+
+install -Dm644 "${SCRIPT_DIR}/config/fonts.conf" "${FONTS_DEST}"
+install -Dm644 "${SCRIPT_DIR}/systemd/hyprwhspr.service.d/font.conf" "${DROPIN_DEST}"
+echo "Installed hyprwhspr-scoped CJK fontconfig override: ${FONTS_DEST} & ${DROPIN_DEST}"
 
 if (( WITH_PLUGIN )); then
   install -Dm644 "${SCRIPT_DIR}/omarchy-plugin/grainfire.hyprwhspr/manifest.json" "${PLUGIN_DEST}/manifest.json"
