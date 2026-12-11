@@ -1,0 +1,6 @@
+credentials
+*.bak
+*.bak.*
+__pycache__/
+*.py[cod]
+.env

@@ -1,0 +1,13 @@
+[Unit]
+Description=Local Gemini Transcribe 1 OpenAI-compatible proxy for hyprwhspr
+Before=hyprwhspr.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/hyprwhspr-gemini-transcribe-proxy
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

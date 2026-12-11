@@ -1,0 +1,29 @@
+{
+  "$schema": "https://raw.githubusercontent.com/goodroot/hyprwhspr/main/share/config.schema.json",
+  "transcription_backend": "rest-api",
+  "websocket_provider": "custom",
+  "websocket_protocol": "deepgram",
+  "websocket_url": "ws://127.0.0.1:8787/v1/listen",
+  "websocket_model": "gemini-transcribe-live-1",
+  "websocket_sample_rate": 16000,
+  "realtime_timeout": 20,
+  "mic_osd_pill_transcript_enabled": true,
+  "rest_endpoint_url": "http://127.0.0.1:8787/v1/audio/transcriptions",
+  "rest_api_provider": "google",
+  "rest_body": {
+    "model": "gemini-transcribe-1",
+    "mode": "smart",
+    "custom_vocabulary": [
+      "Omarchy",
+      "hyprwhspr",
+      "Hyprland",
+      "Wayland"
+    ]
+  },
+  "rest_timeout": 30,
+  "external_bindings": true,
+  "mic_osd_enabled": true,
+  "mic_osd_style": "pill",
+  "tray_icon_enabled": false,
+  "audio_feedback": true
+}

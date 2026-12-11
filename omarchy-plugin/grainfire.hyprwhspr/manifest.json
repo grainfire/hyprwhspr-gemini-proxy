@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "grainfire.hyprwhspr",
+  "name": "hyprwhspr",
+  "version": "1.0.0",
+  "author": "grainfire",
+  "license": "MIT",
+  "description": "Minimal triangle dictation indicator and quick toggle for hyprwhspr in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Widget.qml"
+  },
+  "barWidget": {
+    "displayName": "hyprwhspr",
+    "description": "Minimal triangle indicator for hyprwhspr dictation status.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

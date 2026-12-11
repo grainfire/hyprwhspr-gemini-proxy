@@ -1,0 +1,852 @@
+#!/usr/bin/env python3
+"""Local OpenAI + Deepgram-compatible proxy backed by Gemini Transcribe 1 & Live 1."""
+
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+from email.parser import BytesParser
+from email.policy import default as email_policy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import requests
+import websocket
+
+HOST = os.environ.get("HYPRWHSPR_GEMINI_PROXY_HOST", "127.0.0.1")
+PORT = int(os.environ.get("HYPRWHSPR_GEMINI_PROXY_PORT", "8787"))
+DEFAULT_MODEL = os.environ.get("HYPRWHSPR_GEMINI_TRANSCRIBE_MODEL", "gemini-transcribe-1")
+DEFAULT_LIVE_MODEL = os.environ.get("HYPRWHSPR_GEMINI_LIVE_MODEL", "gemini-transcribe-live-1")
+DEFAULT_MODE = os.environ.get("HYPRWHSPR_GEMINI_TRANSCRIBE_MODE", "smart")
+TIMEOUT_SECS = float(os.environ.get("HYPRWHSPR_GEMINI_TRANSCRIBE_TIMEOUT", "25"))
+
+CREDENTIALS_PATH = (
+    Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+    / "hyprwhspr"
+    / "credentials"
+)
+CONFIG_PATH = (
+    Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+    / "hyprwhspr"
+    / "config.json"
+)
+
+INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+GEMINI_LIVE_WS_URL = (
+    "wss://generativelanguage.googleapis.com/ws/"
+    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+)
+WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+KEY_PARAM_RE = re.compile(r"([?&]key=)[^&\s\"']+")
+
+# Persistent HTTP session pool per worker thread for batch fallback requests.
+_THREAD_LOCAL = threading.local()
+
+
+def _http_session() -> requests.Session:
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        _THREAD_LOCAL.session = session
+    return session
+
+
+def redact_secrets(text: str) -> str:
+    return KEY_PARAM_RE.sub(r"\1REDACTED", text)
+
+
+def log_info(msg: str) -> None:
+    sys.stderr.write(f"[gemini-proxy] {redact_secrets(msg)}\n")
+    sys.stderr.flush()
+
+
+def load_stored_api_key() -> str:
+    env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if env_key:
+        return env_key.strip()
+    if CREDENTIALS_PATH.exists():
+        data = json.loads(CREDENTIALS_PATH.read_text(encoding="utf-8"))
+        key = (data.get("google") or "").strip()
+        if key:
+            return key
+    raise RuntimeError(f"No Google Gemini API key found in {CREDENTIALS_PATH}")
+
+
+def resolve_api_key(auth_header: str = "") -> str:
+    lower = auth_header.lower()
+    if lower.startswith("bearer ") and auth_header[7:].strip():
+        candidate = auth_header[7:].strip()
+        # Accept real Google keys if passed, otherwise fall back to stored Google key.
+        if candidate.startswith("AIza"):
+            return candidate
+    if lower.startswith("token ") and auth_header[6:].strip():
+        candidate = auth_header[6:].strip()
+        if candidate.startswith("AIza"):
+            return candidate
+    return load_stored_api_key()
+
+
+def load_live_settings(query_model: str | None = None, query_lang: str | None = None) -> dict:
+    """Load fresh mode/vocab/language settings from hyprwhspr config.json."""
+    mode = DEFAULT_MODE
+    custom_vocab: list[str] = []
+    language_codes: list[str] = []
+    top_language: str | None = None
+
+    try:
+        if CONFIG_PATH.exists():
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                lang_val = cfg.get("language")
+                if isinstance(lang_val, str) and lang_val.strip():
+                    top_language = lang_val.strip()
+                rest_body = cfg.get("rest_body")
+                if isinstance(rest_body, dict):
+                    raw_mode = rest_body.get("mode")
+                    if isinstance(raw_mode, str) and raw_mode.strip():
+                        mode = raw_mode.strip()
+                    raw_vocab = rest_body.get("custom_vocabulary")
+                    if isinstance(raw_vocab, list):
+                        custom_vocab = [
+                            str(item).strip()
+                            for item in raw_vocab
+                            if isinstance(item, str) and item.strip()
+                        ][:1000]
+                    raw_langs = rest_body.get("language_codes")
+                    if isinstance(raw_langs, list):
+                        language_codes = [
+                            str(item).strip()
+                            for item in raw_langs
+                            if isinstance(item, str) and item.strip()
+                        ]
+    except Exception as exc:
+        log_info(f"Warning: failed reading {CONFIG_PATH}: {exc}")
+
+    # Deepgram client passes language=multi for auto-detect; Live API uses [] for auto-detect.
+    if not language_codes:
+        if query_lang and query_lang.strip().lower() not in ("multi", "auto"):
+            language_codes = [query_lang.strip()]
+        elif top_language and top_language.lower() not in ("multi", "auto"):
+            language_codes = [top_language]
+
+    normalized_mode = "VERBATIM" if mode.strip().upper() == "VERBATIM" else "SMART"
+    model = (query_model or "").strip() or DEFAULT_LIVE_MODEL
+    if model == DEFAULT_MODEL:
+        model = DEFAULT_LIVE_MODEL
+
+    return {
+        "model": model,
+        "mode": normalized_mode,
+        "custom_vocabulary": custom_vocab,
+        "language_codes": language_codes,
+    }
+
+
+def parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, list[str]], bytes, str]:
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = BytesParser(policy=email_policy).parsebytes(header + body)
+    if not msg.is_multipart():
+        raise ValueError("Expected multipart/form-data payload")
+
+    fields: dict[str, list[str]] = {}
+    file_bytes = b""
+    file_mime = "audio/wav"
+
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if not name:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if name == "file":
+            file_bytes = payload
+            ct = part.get_content_type()
+            if ct and ct != "application/octet-stream":
+                file_mime = ct
+        else:
+            val = payload.decode("utf-8", errors="replace").strip()
+            if val:
+                fields.setdefault(name, []).append(val)
+
+    if not file_bytes:
+        raise ValueError("Missing 'file' field in multipart upload")
+    return fields, file_bytes, file_mime
+
+
+def extract_interaction_text(data: dict) -> str:
+    for key in ("outputs", "steps"):
+        items = data.get(key)
+        if not isinstance(items, list):
+            continue
+        texts: list[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "text" and isinstance(item.get("text"), str):
+                texts.append(item["text"])
+            content = item.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        texts.append(part["text"])
+        if texts:
+            return "".join(texts).strip()
+    return ""
+
+
+def transcribe_with_gemini(
+    audio_bytes: bytes,
+    mime_type: str,
+    api_key: str,
+    model: str,
+    mode: str = "smart",
+    language_codes: list[str] | None = None,
+    custom_vocabulary: list[str] | None = None,
+) -> str:
+    transcription_config: dict = {"mode": mode}
+    if language_codes:
+        transcription_config["language_codes"] = language_codes
+    if custom_vocabulary:
+        transcription_config["custom_vocabulary"] = custom_vocabulary[:1000]
+
+    payload = {
+        "model": model,
+        "input": [
+            {
+                "type": "audio",
+                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                "mime_type": mime_type,
+            }
+        ],
+        "generation_config": {
+            "transcription_config": transcription_config,
+        },
+    }
+
+    resp = _http_session().post(
+        INTERACTIONS_URL,
+        json=payload,
+        headers={"x-goog-api-key": api_key},
+        timeout=TIMEOUT_SECS,
+    )
+    if not resp.ok:
+        raise urllib.error.HTTPError(
+            INTERACTIONS_URL,
+            resp.status_code,
+            resp.text[:400],
+            resp.headers,
+            None,
+        )
+
+    return extract_interaction_text(resp.json())
+
+
+def _unmask(payload: bytes, mask: bytes) -> bytes:
+    n = len(payload)
+    if n == 0:
+        return b""
+    repeated = (mask * ((n + 3) // 4))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(repeated, "big")).to_bytes(n, "big")
+
+
+class LocalWebSocket:
+    """Minimal thread-safe RFC 6455 server connection over BaseHTTPRequestHandler."""
+
+    def __init__(self, rfile, sock: socket.socket):
+        self._rfile = rfile
+        self._sock = sock
+        self._send_lock = threading.Lock()
+        self._closed = False
+
+    def _read_exact(self, n: int) -> bytes:
+        chunks = []
+        remaining = n
+        while remaining > 0:
+            data = self._rfile.read(remaining)
+            if not data:
+                raise EOFError("WebSocket EOF")
+            chunks.append(data)
+            remaining -= len(data)
+        return b"".join(chunks)
+
+    def recv_message(self) -> tuple[int, bytes] | None:
+        """Read next complete text (1), binary (2), or close (8) message; handle pings internally."""
+        fragments: list[bytes] = []
+        msg_opcode: int | None = None
+
+        while True:
+            hdr = self._read_exact(2)
+            b1, b2 = hdr[0], hdr[1]
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+
+            if length == 126:
+                length = struct.unpack(">H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._read_exact(8))[0]
+
+            mask = self._read_exact(4) if masked else b""
+            payload = self._read_exact(length) if length > 0 else b""
+            if masked and length > 0:
+                payload = _unmask(payload, mask)
+
+            if opcode == 0x8:  # Close
+                code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1000
+                self.send_close(code)
+                return (0x8, payload)
+            if opcode == 0x9:  # Ping
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+
+            if opcode != 0x0:
+                msg_opcode = opcode
+                fragments = [payload]
+            else:
+                fragments.append(payload)
+
+            if fin:
+                return (msg_opcode or 0x1, b"".join(fragments))
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray()
+        header.append(0x80 | (opcode & 0x0F))
+        length = len(payload)
+        if length < 126:
+            header.append(length)
+        elif length < 65536:
+            header.append(126)
+            header.extend(struct.pack(">H", length))
+        else:
+            header.append(127)
+            header.extend(struct.pack(">Q", length))
+
+        frame = bytes(header) + payload
+        with self._send_lock:
+            if self._closed and opcode != 0x8:
+                return
+            try:
+                self._sock.sendall(frame)
+            except OSError:
+                self._closed = True
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def send_json(self, obj: dict) -> None:
+        self.send_text(json.dumps(obj))
+
+    def send_close(self, code: int = 1000, reason: str = "") -> None:
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+            payload = struct.pack(">H", code) + reason.encode("utf-8")[:123]
+            header = bytearray([0x88, len(payload)])
+            try:
+                self._sock.sendall(bytes(header) + payload)
+            except OSError:
+                pass
+
+
+class GeminiLiveBridge:
+    """Bridges one Deepgram-protocol recording stream to Gemini Transcribe Live 1."""
+
+    _END_SENTINEL = None
+
+    def __init__(self, local_ws: LocalWebSocket, settings: dict, api_key: str, sample_rate: int):
+        self.local_ws = local_ws
+        self.settings = settings
+        self.api_key = api_key
+        self.sample_rate = sample_rate
+
+        self._lock = threading.Lock()
+        self._started = False
+        self._end_queued = False
+        self._finished = False
+        self._stop_event = threading.Event()
+        self._activity_end_sent = threading.Event()
+
+        self._audio_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._audio_bytes = 0
+        self._upstream_ws = None
+        self._sender_thread: threading.Thread | None = None
+        self._receiver_thread: threading.Thread | None = None
+
+        self._saw_interim = False
+        self._saw_final_transcript = False
+        self._final_text = ""
+        self._verbatim_segments: list[str] = []
+
+        self._connect_ms = 0.0
+        self._activity_end_ts = 0.0
+
+    @property
+    def started(self) -> bool:
+        with self._lock:
+            return self._started
+
+    @property
+    def finished(self) -> bool:
+        with self._lock:
+            return self._finished
+
+    def push_audio(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes or self._stop_event.is_set():
+            return
+        start_thread = False
+        with self._lock:
+            if self._finished or self._end_queued:
+                return
+            if not self._started:
+                self._started = True
+                start_thread = True
+            self._audio_bytes += len(pcm_bytes)
+        self._audio_queue.put(pcm_bytes)
+        if start_thread:
+            self._sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
+            self._sender_thread.start()
+
+    def end_input(self) -> None:
+        with self._lock:
+            if self._finished or self._end_queued:
+                return
+            started = self._started
+            self._end_queued = True
+        if not started:
+            self._finish_success()
+            return
+        self._audio_queue.put(self._END_SENTINEL)
+
+    def cancel(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self._finished = True
+            ws = self._upstream_ws
+            self._upstream_ws = None
+        self._audio_queue.put(self._END_SENTINEL)
+        self._close_upstream(ws)
+
+    @staticmethod
+    def _close_upstream(ws) -> None:
+        if ws is None:
+            return
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+    def _finish_success(self) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+            if self.settings["mode"] == "VERBATIM":
+                resolved = " ".join(seg for seg in self._verbatim_segments if seg).strip()
+                if not resolved and self._final_text:
+                    resolved = self._final_text
+            else:
+                resolved = self._final_text.strip()
+            total_bytes = self._audio_bytes
+            connect_ms = self._connect_ms
+            end_ts = self._activity_end_ts
+            ws = self._upstream_ws
+            self._upstream_ws = None
+
+        audio_secs = total_bytes / float(self.sample_rate * 2) if self.sample_rate > 0 else 0.0
+        finalize_ms = (time.monotonic() - end_ts) * 1000.0 if end_ts > 0 else 0.0
+
+        if resolved:
+            self.local_ws.send_json({
+                "type": "Results",
+                "is_final": True,
+                "channel": {"alternatives": [{"transcript": resolved}]},
+            })
+        self.local_ws.send_json({"type": "Metadata", "duration": round(audio_secs, 3)})
+        self.local_ws.send_close(1000, "")
+        self._stop_event.set()
+        self._close_upstream(ws)
+
+        log_info(
+            f"[gemini-live] model={self.settings['model']} mode={self.settings['mode']} "
+            f"audio={audio_secs:.2f}s connect={connect_ms:.0f}ms finalize={finalize_ms:.0f}ms "
+            f"chars={len(resolved)}"
+        )
+
+    def _finish_error(self, message: str) -> None:
+        clean_msg = redact_secrets(message)
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+            ws = self._upstream_ws
+            self._upstream_ws = None
+
+        log_info(f"[gemini-live] error: {clean_msg}")
+        self.local_ws.send_json({"type": "Error", "description": clean_msg})
+        self.local_ws.send_close(1011, "upstream error")
+        self._stop_event.set()
+        self._close_upstream(ws)
+
+    def _drain_next_audio_batch(self) -> tuple[bytes | None, bool]:
+        """Pop queued PCM chunks, coalescing backlog built during TLS/setup handshake."""
+        item = self._audio_queue.get()
+        if item is self._END_SENTINEL:
+            return None, True
+
+        buf = bytearray(item)
+        ended = False
+        max_batch = max(3200, int(self.sample_rate * 2 * 0.5))  # up to 500ms coalesced
+        while len(buf) < max_batch:
+            try:
+                nxt = self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
+            if nxt is self._END_SENTINEL:
+                ended = True
+                break
+            buf.extend(nxt)
+        return bytes(buf), ended
+
+    def _send_upstream_json(self, ws, obj: dict) -> None:
+        ws.send(json.dumps(obj))
+
+    def _recv_upstream_json(self, ws) -> dict:
+        raw = ws.recv()
+        if not raw:
+            raise EOFError("Upstream WebSocket closed")
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        return json.loads(raw)
+
+    def _sender_loop(self) -> None:
+        ws = None
+        try:
+            t0 = time.monotonic()
+            url = f"{GEMINI_LIVE_WS_URL}?key={self.api_key}"
+            ws = websocket.create_connection(
+                url,
+                timeout=TIMEOUT_SECS,
+                enable_multithread=True,
+                sockopt=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)],
+            )
+            with self._lock:
+                if self._stop_event.is_set() or self._finished:
+                    self._close_upstream(ws)
+                    return
+                self._upstream_ws = ws
+
+            input_cfg: dict = {
+                "mode": self.settings["mode"],
+                "languageCodes": self.settings["language_codes"],
+            }
+            if self.settings["custom_vocabulary"]:
+                input_cfg["customVocabulary"] = self.settings["custom_vocabulary"]
+
+            setup_payload = {
+                "setup": {
+                    "model": f"models/{self.settings['model']}",
+                    "generationConfig": {"responseModalities": ["TEXT"]},
+                    "realtimeInputConfig": {
+                        "automaticActivityDetection": {"disabled": True}
+                    },
+                    "inputAudioTranscription": input_cfg,
+                }
+            }
+            self._send_upstream_json(ws, setup_payload)
+
+            setup_resp = self._recv_upstream_json(ws)
+            if "setupComplete" not in setup_resp:
+                raise RuntimeError(f"Unexpected setup response: {setup_resp}")
+
+            self._connect_ms = (time.monotonic() - t0) * 1000.0
+            self._send_upstream_json(ws, {"realtimeInput": {"activityStart": {}}})
+
+            self._receiver_thread = threading.Thread(
+                target=self._receiver_loop, args=(ws,), daemon=True
+            )
+            self._receiver_thread.start()
+
+            mime = f"audio/pcm;rate={self.sample_rate}"
+            while not self._stop_event.is_set():
+                pcm_batch, ended = self._drain_next_audio_batch()
+                if self._stop_event.is_set():
+                    break
+                if pcm_batch:
+                    self._send_upstream_json(
+                        ws,
+                        {
+                            "realtimeInput": {
+                                "audio": {
+                                    "data": base64.b64encode(pcm_batch).decode("ascii"),
+                                    "mimeType": mime,
+                                }
+                            }
+                        },
+                    )
+                if ended or pcm_batch is None:
+                    with self._lock:
+                        self._activity_end_ts = time.monotonic()
+                    self._activity_end_sent.set()
+                    self._send_upstream_json(ws, {"realtimeInput": {"activityEnd": {}}})
+                    return
+        except Exception as exc:
+            if not self._stop_event.is_set() and not self.finished:
+                self._finish_error(f"Upstream live error: {exc}")
+
+    def _receiver_loop(self, ws) -> None:
+        saw_activity_end = False
+        try:
+            ws.settimeout(TIMEOUT_SECS)
+            while not self._stop_event.is_set() and not self.finished:
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    if saw_activity_end and self._activity_end_sent.is_set():
+                        # Google confirmed ACTIVITY_END and emitted no turn (e.g. pure silence).
+                        self._finish_success()
+                        return
+                    if not self._activity_end_sent.is_set():
+                        # Recording still active during long pause; keep waiting.
+                        continue
+                    self._finish_error("Timeout waiting for Gemini live transcript")
+                    return
+
+                if not raw:
+                    break
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                event = json.loads(raw)
+
+                sc = event.get("serverContent") or {}
+                interim = sc.get("interimInputTranscription")
+                if isinstance(interim, dict):
+                    text = (interim.get("text") or "").strip()
+                    if text and not self.finished:
+                        with self._lock:
+                            self._saw_interim = True
+                        self.local_ws.send_json({
+                            "type": "Results",
+                            "is_final": False,
+                            "channel": {"alternatives": [{"transcript": text}]},
+                        })
+
+                final_it = sc.get("inputTranscription")
+                if isinstance(final_it, dict):
+                    text = (final_it.get("text") or "").strip()
+                    with self._lock:
+                        self._saw_final_transcript = True
+                        if self.settings["mode"] == "VERBATIM":
+                            if text:
+                                self._verbatim_segments.append(text)
+                        else:
+                            # SMART mode emits cumulative replacement text per turn.
+                            self._final_text = text
+
+                if (sc.get("generationComplete") or sc.get("turnComplete")) and self._activity_end_sent.is_set():
+                    self._finish_success()
+                    return
+
+                va = event.get("voiceActivity") or {}
+                if va.get("type") == "ACTIVITY_END" and self._activity_end_sent.is_set():
+                    saw_activity_end = True
+                    with self._lock:
+                        ready = self._saw_final_transcript
+                        had_interim = self._saw_interim
+                    if ready:
+                        self._finish_success()
+                        return
+                    # Silence-only recordings omit generationComplete after ACTIVITY_END.
+                    ws.settimeout(1.5 if had_interim else 0.25)
+
+            if not self.finished and not self._stop_event.is_set():
+                if self._activity_end_sent.is_set() and (self._saw_final_transcript or not self._saw_interim):
+                    self._finish_success()
+                else:
+                    self._finish_error("Upstream connection closed before completion")
+        except Exception as exc:
+            if not self._stop_event.is_set() and not self.finished:
+                self._finish_error(f"Upstream receive error: {exc}")
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        log_info(fmt % args)
+
+    def _send_json(self, status: int, obj: dict):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        upgrade = self.headers.get("Upgrade", "").lower()
+
+        if parsed.path.startswith("/v1/listen") and upgrade == "websocket":
+            self._handle_websocket_listen(parsed.query)
+            return
+
+        if parsed.path.rstrip("/") in ("", "/health"):
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "model": DEFAULT_MODEL,
+                    "live_model": DEFAULT_LIVE_MODEL,
+                    "mode": DEFAULT_MODE,
+                },
+            )
+            return
+
+        self._send_json(404, {"error": "Not found"})
+
+    def _handle_websocket_listen(self, query_string: str) -> None:
+        ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
+        if not ws_key:
+            self._send_json(400, {"error": "Missing Sec-WebSocket-Key"})
+            return
+
+        params = urllib.parse.parse_qs(query_string)
+        query_model = (params.get("model") or [None])[0]
+        query_lang = (params.get("language") or [None])[0]
+        try:
+            sample_rate = int((params.get("sample_rate") or ["16000"])[0])
+        except ValueError:
+            sample_rate = 16000
+        if sample_rate not in (8000, 16000):
+            sample_rate = 16000
+
+        try:
+            api_key = resolve_api_key(self.headers.get("Authorization", ""))
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+
+        accept = base64.b64encode(
+            hashlib.sha1((ws_key + WS_MAGIC_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+        local_ws = LocalWebSocket(self.rfile, self.connection)
+        settings = load_live_settings(query_model=query_model, query_lang=query_lang)
+        bridge = GeminiLiveBridge(
+            local_ws=local_ws,
+            settings=settings,
+            api_key=api_key,
+            sample_rate=sample_rate,
+        )
+
+        try:
+            while True:
+                msg = local_ws.recv_message()
+                if msg is None:
+                    break
+                opcode, payload = msg
+                if opcode == 0x8:  # Close
+                    if not bridge.finished:
+                        bridge.cancel()
+                    break
+                if opcode == 0x2:  # Binary PCM16 audio frame
+                    bridge.push_audio(payload)
+                elif opcode == 0x1:  # Control JSON frame
+                    try:
+                        evt = json.loads(payload.decode("utf-8"))
+                    except Exception:
+                        continue
+                    etype = evt.get("type")
+                    if etype == "KeepAlive":
+                        continue
+                    if etype in ("Finalize", "CloseStream"):
+                        bridge.end_input()
+        except EOFError:
+            if not bridge.finished:
+                bridge.cancel()
+        except Exception as exc:
+            if not bridge.finished:
+                log_info(f"[gemini-live] local socket error: {exc}")
+                bridge.cancel()
+
+    def do_POST(self):
+        if not self.path.startswith("/v1/audio/transcriptions"):
+            self._send_json(404, {"error": "Not found"})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            content_type = self.headers.get("Content-Type", "")
+            fields, audio_bytes, mime_type = parse_multipart(content_type, body)
+
+            api_key = resolve_api_key(self.headers.get("Authorization", ""))
+            model = (fields.get("model") or [DEFAULT_MODEL])[0]
+            mode = (fields.get("mode") or [DEFAULT_MODE])[0]
+            language_codes = fields.get("language_codes") or fields.get("language") or []
+            custom_vocab = fields.get("custom_vocabulary") or []
+
+            text = transcribe_with_gemini(
+                audio_bytes=audio_bytes,
+                mime_type=mime_type,
+                api_key=api_key,
+                model=model,
+                mode=mode,
+                language_codes=language_codes,
+                custom_vocabulary=custom_vocab,
+            )
+            self._send_json(200, {"text": text})
+        except urllib.error.HTTPError as exc:
+            log_info(f"Gemini HTTP {exc.code}: {exc.reason}")
+            self._send_json(exc.code, {"error": exc.reason})
+        except Exception as exc:
+            log_info(f"Error: {exc}")
+            self._send_json(500, {"error": str(exc)})
+
+
+def main():
+    server = ReusableThreadingHTTPServer((HOST, PORT), Handler)
+    log_info(
+        f"Listening on http://{HOST}:{PORT} "
+        f"(batch: {DEFAULT_MODEL}, live: {DEFAULT_LIVE_MODEL}, mode: {DEFAULT_MODE})"
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
