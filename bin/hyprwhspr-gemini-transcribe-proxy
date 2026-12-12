@@ -3,6 +3,7 @@
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import queue
@@ -12,7 +13,6 @@ import struct
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
 from email.parser import BytesParser
 from email.policy import default as email_policy
@@ -22,7 +22,12 @@ from pathlib import Path
 import requests
 import websocket
 
-HOST = os.environ.get("HYPRWHSPR_GEMINI_PROXY_HOST", "127.0.0.1")
+HOST = "127.0.0.1"
+MAX_UPLOAD = 16 * 1024 * 1024
+MAX_MESSAGE = 64 * 1024
+MAX_QUEUE = 128
+MAX_SECONDS = 600
+MAX_CLIENTS = 8
 PORT = int(os.environ.get("HYPRWHSPR_GEMINI_PROXY_PORT", "8787"))
 DEFAULT_MODEL = os.environ.get("HYPRWHSPR_GEMINI_TRANSCRIBE_MODEL", "gemini-transcribe-1")
 DEFAULT_LIVE_MODEL = os.environ.get("HYPRWHSPR_GEMINI_LIVE_MODEL", "gemini-transcribe-live-1")
@@ -81,21 +86,22 @@ def load_stored_api_key() -> str:
     raise RuntimeError(f"No Google Gemini API key found in {CREDENTIALS_PATH}")
 
 
-def resolve_api_key(auth_header: str = "") -> str:
-    lower = auth_header.lower()
-    if lower.startswith("bearer ") and auth_header[7:].strip():
-        candidate = auth_header[7:].strip()
-        # Accept real Google keys if passed, otherwise fall back to stored Google key.
-        if candidate.startswith("AIza"):
-            return candidate
-    if lower.startswith("token ") and auth_header[6:].strip():
-        candidate = auth_header[6:].strip()
-        if candidate.startswith("AIza"):
-            return candidate
-    return load_stored_api_key()
+def authorized(header: str) -> bool:
+    scheme, _, token = header.partition(" ")
+    if scheme.lower() not in ("token", "bearer") or not token.isascii():
+        return False
+    try:
+        if CREDENTIALS_PATH.stat().st_mode & 0o077:
+            return False
+        expected = json.loads(CREDENTIALS_PATH.read_text(encoding="utf-8")).get("custom")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (isinstance(expected, str) and expected.startswith("hp1_")
+            and len(expected) >= 36 and expected.isascii()
+            and hmac.compare_digest(token, expected))
 
 
-def load_live_settings(query_model: str | None = None, query_lang: str | None = None) -> dict:
+def load_live_settings(query_lang: str | None = None) -> dict:
     """Load fresh mode/vocab/language settings from hyprwhspr config.json."""
     mode = DEFAULT_MODE
     custom_vocab: list[str] = []
@@ -128,8 +134,8 @@ def load_live_settings(query_model: str | None = None, query_lang: str | None = 
                             for item in raw_langs
                             if isinstance(item, str) and item.strip()
                         ]
-    except Exception as exc:
-        log_info(f"Warning: failed reading {CONFIG_PATH}: {exc}")
+    except Exception:
+        log_info("Could not read configuration")
 
     # Deepgram client passes language=multi for auto-detect; Live API uses [] for auto-detect.
     if not language_codes:
@@ -139,12 +145,9 @@ def load_live_settings(query_model: str | None = None, query_lang: str | None = 
             language_codes = [top_language]
 
     normalized_mode = "VERBATIM" if mode.strip().upper() == "VERBATIM" else "SMART"
-    model = (query_model or "").strip() or DEFAULT_LIVE_MODEL
-    if model == DEFAULT_MODEL:
-        model = DEFAULT_LIVE_MODEL
 
     return {
-        "model": model,
+        "model": DEFAULT_LIVE_MODEL,
         "mode": normalized_mode,
         "custom_vocabulary": custom_vocab,
         "language_codes": language_codes,
@@ -218,6 +221,7 @@ def transcribe_with_gemini(
         transcription_config["custom_vocabulary"] = custom_vocabulary[:1000]
 
     payload = {
+        "store": False,
         "model": model,
         "input": [
             {
@@ -234,17 +238,12 @@ def transcribe_with_gemini(
     resp = _http_session().post(
         INTERACTIONS_URL,
         json=payload,
+        allow_redirects=False,
         headers={"x-goog-api-key": api_key},
         timeout=TIMEOUT_SECS,
     )
-    if not resp.ok:
-        raise urllib.error.HTTPError(
-            INTERACTIONS_URL,
-            resp.status_code,
-            resp.text[:400],
-            resp.headers,
-            None,
-        )
+    if not 200 <= resp.status_code < 300:
+        raise requests.HTTPError(response=resp)
 
     return extract_interaction_text(resp.json())
 
@@ -280,6 +279,7 @@ class LocalWebSocket:
     def recv_message(self) -> tuple[int, bytes] | None:
         """Read next complete text (1), binary (2), or close (8) message; handle pings internally."""
         fragments: list[bytes] = []
+        total = 0
         msg_opcode: int | None = None
 
         while True:
@@ -295,7 +295,18 @@ class LocalWebSocket:
             elif length == 127:
                 length = struct.unpack(">Q", self._read_exact(8))[0]
 
-            mask = self._read_exact(4) if masked else b""
+            if not masked or b1 & 0x70 or opcode not in (0, 1, 2, 8, 9, 10):
+                raise ValueError("Invalid client frame")
+            if opcode >= 8:
+                if not fin or length > 125:
+                    raise ValueError("Invalid control frame")
+            else:
+                if (opcode == 0) != (msg_opcode is not None):
+                    raise ValueError("Invalid continuation")
+                total += length
+                if total > MAX_MESSAGE or len(fragments) >= 128:
+                    raise OverflowError
+            mask = self._read_exact(4)
             payload = self._read_exact(length) if length > 0 else b""
             if masked and length > 0:
                 payload = _unmask(payload, mask)
@@ -378,7 +389,7 @@ class GeminiLiveBridge:
         self._stop_event = threading.Event()
         self._activity_end_sent = threading.Event()
 
-        self._audio_queue: queue.Queue[bytes | None] = queue.Queue()
+        self._audio_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=MAX_QUEUE)
         self._audio_bytes = 0
         self._upstream_ws = None
         self._sender_thread: threading.Thread | None = None
@@ -413,7 +424,9 @@ class GeminiLiveBridge:
                 self._started = True
                 start_thread = True
             self._audio_bytes += len(pcm_bytes)
-        self._audio_queue.put(pcm_bytes)
+        if self._audio_bytes > MAX_SECONDS * self.sample_rate * 2:
+            raise OverflowError
+        self._audio_queue.put_nowait(pcm_bytes)
         if start_thread:
             self._sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
             self._sender_thread.start()
@@ -427,7 +440,7 @@ class GeminiLiveBridge:
         if not started:
             self._finish_success()
             return
-        self._audio_queue.put(self._END_SENTINEL)
+        self._audio_queue.put_nowait(self._END_SENTINEL)
 
     def cancel(self) -> None:
         self._stop_event.set()
@@ -435,7 +448,7 @@ class GeminiLiveBridge:
             self._finished = True
             ws = self._upstream_ws
             self._upstream_ws = None
-        self._audio_queue.put(self._END_SENTINEL)
+
         self._close_upstream(ws)
 
     @staticmethod
@@ -501,7 +514,14 @@ class GeminiLiveBridge:
 
     def _drain_next_audio_batch(self) -> tuple[bytes | None, bool]:
         """Pop queued PCM chunks, coalescing backlog built during TLS/setup handshake."""
-        item = self._audio_queue.get()
+        while not self._stop_event.is_set():
+            try:
+                item = self._audio_queue.get(timeout=0.5)
+                break
+            except queue.Empty:
+                continue
+        else:
+            return None, True
         if item is self._END_SENTINEL:
             return None, True
 
@@ -534,9 +554,10 @@ class GeminiLiveBridge:
         ws = None
         try:
             t0 = time.monotonic()
-            url = f"{GEMINI_LIVE_WS_URL}?key={self.api_key}"
             ws = websocket.create_connection(
-                url,
+                GEMINI_LIVE_WS_URL,
+                header={"x-goog-api-key": self.api_key},
+                redirect_limit=0,
                 timeout=TIMEOUT_SECS,
                 enable_multithread=True,
                 sockopt=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)],
@@ -568,7 +589,7 @@ class GeminiLiveBridge:
 
             setup_resp = self._recv_upstream_json(ws)
             if "setupComplete" not in setup_resp:
-                raise RuntimeError(f"Unexpected setup response: {setup_resp}")
+                raise RuntimeError("Live setup failed")
 
             self._connect_ms = (time.monotonic() - t0) * 1000.0
             self._send_upstream_json(ws, {"realtimeInput": {"activityStart": {}}})
@@ -601,9 +622,9 @@ class GeminiLiveBridge:
                     self._activity_end_sent.set()
                     self._send_upstream_json(ws, {"realtimeInput": {"activityEnd": {}}})
                     return
-        except Exception as exc:
+        except Exception:
             if not self._stop_event.is_set() and not self.finished:
-                self._finish_error(f"Upstream live error: {exc}")
+                self._finish_error("Live connection failed")
 
     def _receiver_loop(self, ws) -> None:
         saw_activity_end = False
@@ -675,25 +696,62 @@ class GeminiLiveBridge:
                     self._finish_success()
                 else:
                     self._finish_error("Upstream connection closed before completion")
-        except Exception as exc:
+        except Exception:
             if not self._stop_event.is_set() and not self.finished:
-                self._finish_error(f"Upstream receive error: {exc}")
+                self._finish_error("Live response failed")
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(MAX_CLIENTS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        log_info(fmt % args)
+        # Never log request paths, headers or exception bodies.
+        pass
+
+    timeout = 30
+
+    def _authenticate(self):
+        authority = f"{HOST}:{self.server.server_port}"
+        origins = self.headers.get_all("Origin", [])
+        if (self.headers.get_all("Host") != [authority] or
+                origins not in ([], ["http://" + authority])):
+            self._send_json(403, {"error": "Local clients only"})
+            return False
+        if not authorized(self.headers.get("Authorization", "")):
+            self._send_json(401, {"error": "Local credential required"})
+            return False
+        return True
 
     def _send_json(self, status: int, obj: dict):
+        self.close_connection = True
         raw = json.dumps(obj).encode("utf-8")
         self.send_response(status)
+        self.send_header("Connection", "close")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -703,8 +761,9 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         upgrade = self.headers.get("Upgrade", "").lower()
 
-        if parsed.path.startswith("/v1/listen") and upgrade == "websocket":
-            self._handle_websocket_listen(parsed.query)
+        if parsed.path == "/v1/listen" and upgrade == "websocket":
+            if self._authenticate():
+                self._handle_websocket_listen(parsed.query)
             return
 
         if parsed.path.rstrip("/") in ("", "/health"):
@@ -728,7 +787,6 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         params = urllib.parse.parse_qs(query_string)
-        query_model = (params.get("model") or [None])[0]
         query_lang = (params.get("language") or [None])[0]
         try:
             sample_rate = int((params.get("sample_rate") or ["16000"])[0])
@@ -738,9 +796,9 @@ class Handler(BaseHTTPRequestHandler):
             sample_rate = 16000
 
         try:
-            api_key = resolve_api_key(self.headers.get("Authorization", ""))
-        except Exception as exc:
-            self._send_json(500, {"error": str(exc)})
+            api_key = load_stored_api_key()
+        except Exception:
+            self._send_json(503, {"error": "Transcription unavailable"})
             return
 
         accept = base64.b64encode(
@@ -760,8 +818,9 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+        self.connection.settimeout(90)
         local_ws = LocalWebSocket(self.rfile, self.connection)
-        settings = load_live_settings(query_model=query_model, query_lang=query_lang)
+        settings = load_live_settings(query_lang=query_lang)
         bridge = GeminiLiveBridge(
             local_ws=local_ws,
             settings=settings,
@@ -791,27 +850,41 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     if etype in ("Finalize", "CloseStream"):
                         bridge.end_input()
-        except EOFError:
-            if not bridge.finished:
-                bridge.cancel()
-        except Exception as exc:
-            if not bridge.finished:
-                log_info(f"[gemini-live] local socket error: {exc}")
-                bridge.cancel()
+        except (queue.Full, OverflowError):
+            local_ws.send_close(1009, "Audio limit exceeded")
+        except (ValueError, AttributeError):
+            local_ws.send_close(1002, "Invalid frame")
+        except (EOFError, OSError):
+            pass
+        finally:
+            bridge.cancel()
 
     def do_POST(self):
-        if not self.path.startswith("/v1/audio/transcriptions"):
+        if self.path != "/v1/audio/transcriptions":
             self._send_json(404, {"error": "Not found"})
+            return
+        if not self._authenticate():
+            return
+        try:
+            if "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) != 1:
+                raise ValueError
+            length = int(self.headers["Content-Length"])
+            if length <= 0:
+                raise ValueError
+            if length > MAX_UPLOAD:
+                self._send_json(413, {"error": "Upload too large"})
+                return
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError
+            fields, audio_bytes, mime_type = parse_multipart(self.headers.get("Content-Type", ""), body)
+        except (ValueError, OSError):
+            self._send_json(400, {"error": "Invalid audio upload"})
             return
 
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length)
-            content_type = self.headers.get("Content-Type", "")
-            fields, audio_bytes, mime_type = parse_multipart(content_type, body)
-
-            api_key = resolve_api_key(self.headers.get("Authorization", ""))
-            model = (fields.get("model") or [DEFAULT_MODEL])[0]
+            api_key = load_stored_api_key()
+            model = DEFAULT_MODEL
             mode = (fields.get("mode") or [DEFAULT_MODE])[0]
             language_codes = fields.get("language_codes") or fields.get("language") or []
             custom_vocab = fields.get("custom_vocabulary") or []
@@ -826,12 +899,13 @@ class Handler(BaseHTTPRequestHandler):
                 custom_vocabulary=custom_vocab,
             )
             self._send_json(200, {"text": text})
-        except urllib.error.HTTPError as exc:
-            log_info(f"Gemini HTTP {exc.code}: {exc.reason}")
-            self._send_json(exc.code, {"error": exc.reason})
-        except Exception as exc:
-            log_info(f"Error: {exc}")
-            self._send_json(500, {"error": str(exc)})
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else 502
+            log_info(f"Gemini HTTP {code}")
+            self._send_json(code if 400 <= code <= 599 else 502, {"error": "Transcription failed"})
+        except Exception:
+            log_info("Batch request failed")
+            self._send_json(503, {"error": "Transcription unavailable"})
 
 
 def main():

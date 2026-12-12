@@ -8,6 +8,11 @@ ExecStart=/usr/bin/python3 %h/.local/bin/hyprwhspr-gemini-transcribe-proxy
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=512M
+TasksMax=48
+LimitCORE=0
 
 [Install]
 WantedBy=default.target

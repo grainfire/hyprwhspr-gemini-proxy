@@ -9,7 +9,7 @@
   "realtime_timeout": 20,
   "mic_osd_pill_transcript_enabled": true,
   "rest_endpoint_url": "http://127.0.0.1:8787/v1/audio/transcriptions",
-  "rest_api_provider": "google",
+  "rest_api_provider": "custom",
   "rest_body": {
     "model": "gemini-transcribe-1",
     "mode": "smart",
